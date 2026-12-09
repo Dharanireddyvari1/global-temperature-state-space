@@ -1,0 +1,322 @@
+---
+title: "Global Temperature Trends with State-Space Models and the Kalman Filter"
+author: "Dharani Reddyvari"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.align = "center")
+
+fig_dir <- file.path("..", "figures")
+dir.create(fig_dir, showWarnings = FALSE)
+save_fig <- function(plot, name, width = 8, height = 4.5) {
+  ggplot2::ggsave(file.path(fig_dir, name), plot, width = width, height = height, dpi = 150)
+}
+```
+
+## The question
+
+Two global temperature records, **land + ocean** and **land only**, are noisy measurements of
+one underlying warming process. This project asks three questions:
+
+1. How do we estimate that shared trend while separating it from year-to-year measurement noise?
+2. Does land respond to the trend more strongly than the global average?
+3. How well does the model forecast, compared with a standard ARIMA model?
+
+A **state-space model** answers all three. One hidden state (the "true" temperature anomaly) evolves
+as a random walk with drift, and each observed series is a noisy reading of that state.
+
+$$
+\begin{aligned}
+x_t &= x_{t-1} + u + w_t, & w_t &\sim N(0, q) & \text{(state: underlying trend)}\\
+\mathbf{y}_t &= \mathbf{z}\, x_t + \mathbf{v}_t, & \mathbf{v}_t &\sim N(\mathbf{0}, \mathbf{R}) & \text{(observations: two records)}
+\end{aligned}
+$$
+
+The parameters are estimated by maximum likelihood, using the Kalman filter, with the `MARSS` package.
+
+```{r packages}
+library(tidyverse)
+library(MARSS)
+
+temps <- read_csv(file.path("..", "data", "global_temperature_anomalies.csv"))
+Y <- t(as.matrix(temps[, c("global_land_ocean", "land")]))
+rownames(Y) <- c("global", "land")
+years <- temps$year
+range(years)
+```
+
+The data are NOAA annual temperature anomalies (°C relative to the 20th-century mean) for 1850–2023,
+from the `astsa` R package (`gtemp_both`, `gtemp_land`).
+
+```{r eda, fig.height=4}
+p_raw <- temps %>%
+  pivot_longer(-year, names_to = "series", values_to = "anomaly") %>%
+  mutate(series = recode(series, global_land_ocean = "Global (land + ocean)", land = "Land only")) %>%
+  ggplot(aes(year, anomaly, colour = series)) +
+  geom_hline(yintercept = 0, colour = "grey70") +
+  geom_line(linewidth = 0.6) +
+  scale_colour_manual(values = c("#4C78A8", "#E45756")) +
+  labs(x = NULL, y = "Temperature anomaly (°C)", colour = NULL) +
+  theme_minimal() + theme(legend.position = "top")
+p_raw
+save_fig(p_raw, "raw_series.png")
+```
+
+Both series trend upward, and the land series is visibly noisier and steeper. The series are not
+stationary, so ARIMA models would have to difference them. A state-space model instead describes
+the trend directly.
+
+## Candidate models
+
+All models share the same state equation (a random walk with drift). They differ in two ways:
+
+- **Loadings `z`:** either both series load equally on the trend (`z = (1, 1)`), or the global series
+  has loading 1 and the land loading `a_land` is estimated. Fixing one loading at 1 is what makes the
+  model identifiable: it gives the hidden trend the same units as the global record.
+- **Observation error covariance `R`:**
+  - *unconstrained:* each series has its own variance, and the errors can be correlated
+  - *diagonal and unequal:* each series has its own variance, with no correlation
+  - *diagonal and equal:* both series share one variance
+
+```{r models}
+base <- list(B = matrix(1), U = matrix("drift"), Q = matrix("q"),
+             A = matrix(0, 2, 1), x0 = matrix("x0"), V0 = matrix(0), tinitx = 0)
+z_equal <- matrix(1, 2, 1)
+z_free  <- matrix(list(1, "a_land"), 2, 1)
+
+specs <- tribble(
+  ~loadings,          ~R,
+  "Equal (1, 1)",     "unconstrained",
+  "Equal (1, 1)",     "diagonal and unequal",
+  "Equal (1, 1)",     "diagonal and equal",
+  "Land estimated",   "unconstrained",
+  "Land estimated",   "diagonal and unequal",
+  "Land estimated",   "diagonal and equal"
+)
+
+fit_spec <- function(loadings, R, data = Y) {
+  Z <- if (loadings == "Equal (1, 1)") z_equal else z_free
+  MARSS(data, model = c(base, list(Z = Z, R = R)), method = "BFGS", silent = TRUE)
+}
+
+specs <- specs %>% mutate(fit = map2(loadings, R, fit_spec))
+
+comparison <- specs %>%
+  mutate(logLik = map_dbl(fit, "logLik"),
+         params = map_dbl(fit, "num.params"),
+         AICc   = map_dbl(fit, "AICc"),
+         a_land = map_dbl(fit, function(f) {
+           cv <- coef(f, type = "vector")
+           if ("Z.a_land" %in% names(cv)) cv[["Z.a_land"]] else NA_real_
+         })) %>%
+  select(-fit) %>%
+  mutate(delta_AICc = AICc - min(AICc)) %>%
+  arrange(AICc)
+
+comparison %>% mutate(across(where(is.numeric), ~ round(.x, 2))) %>% knitr::kable()
+```
+
+```{r best}
+best <- specs$fit[[which.min(map_dbl(specs$fit, "AICc"))]]
+best_ci <- MARSSparamCIs(best)
+best_ci
+```
+
+**Result:** the best model has a **free land loading** and **correlated observation errors**, and it
+is far ahead of the others on AICc.
+
+- **The land loading is about 1.7.** When the global anomaly rises by 1 °C, land anomalies rise by
+  about 1.7 °C. This matches the physics: oceans absorb heat and warm more slowly, so land warms
+  faster than the global average.
+- **Observation errors are positively correlated.** The land record is part of the global record,
+  so they share measurement error.
+- **The drift `u`** is the average warming per year across 1850–2023.
+
+```{r param-table}
+broom::tidy(best_ci) %>%
+  select(term, estimate, std.error, conf.low, conf.up) %>%
+  mutate(across(where(is.numeric), ~ signif(.x, 3))) %>%
+  knitr::kable()
+```
+
+## Kalman smoothing: the underlying trend
+
+The Kalman smoother uses the whole record to estimate the hidden state each year.
+It gives a single combined "true anomaly" estimate from both records, with uncertainty bands.
+
+```{r smoothed, fig.height=4.5}
+trend <- tsSmooth(best, type = "xtT") %>%
+  mutate(year = years[t], lo = .estimate - 1.96 * .se, hi = .estimate + 1.96 * .se)
+
+p_trend <- ggplot(trend, aes(year)) +
+  geom_point(data = temps, aes(y = global_land_ocean), colour = "#4C78A8", size = 0.9, alpha = 0.6) +
+  geom_ribbon(aes(ymin = lo, ymax = hi), fill = "grey30", alpha = 0.25) +
+  geom_line(aes(y = .estimate), linewidth = 0.9) +
+  labs(x = NULL, y = "Temperature anomaly (°C)",
+       title = "Smoothed underlying trend (black, 95% band) vs. observed global anomalies (points)") +
+  theme_minimal() + theme(plot.title = element_text(size = 11))
+p_trend
+save_fig(p_trend, "smoothed_trend.png")
+```
+
+## Diagnostics
+
+If the model is adequate, the one-step-ahead (innovation) residuals should look like white noise.
+
+```{r diagnostics, fig.height=4}
+innov <- residuals(best, type = "tt1") %>%
+  filter(name == "model") %>%
+  mutate(year = years[t], series = recode(.rownames, global = "Global", land = "Land"))
+
+innov %>%
+  group_by(series) %>%
+  summarise(ljung_box_p = Box.test(na.omit(.std.resids), lag = 10, type = "Ljung-Box")$p.value,
+            shapiro_p   = shapiro.test(na.omit(.std.resids))$p.value) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 3))) %>%
+  knitr::kable()
+
+p_resid <- ggplot(innov, aes(year, .std.resids)) +
+  geom_hline(yintercept = 0, colour = "grey50") +
+  geom_hline(yintercept = c(-2, 2), linetype = 2, colour = "grey50") +
+  geom_point(size = 0.8) +
+  facet_wrap(~ series) +
+  labs(x = NULL, y = "Standardized innovation") +
+  theme_minimal()
+p_resid
+save_fig(p_resid, "innovation_residuals.png", height = 3.5)
+```
+
+The **global** innovations look like white noise: the Ljung–Box test shows no autocorrelation and
+they are consistent with normality. The **land** innovations are approximately normal but
+**autocorrelated**: when land is warmer than the shared trend predicts one year, it tends to stay that
+way the next year. A single shared trend does not capture land-specific swings that last several years
+(for example from ENSO or regional weather patterns). A natural next step is to add an AR(1) term to
+the land observation error, or a second land-specific state.
+
+## Out-of-sample test: 2014–2023
+
+The model is fitted on 1850–2013 and then forecasts 2014–2023. That is compared with two common
+baselines, each fitted separately to each series:
+
+- a **random walk with drift**: the last value plus the average yearly change
+- **ARIMA(1,1,1) with drift**, a standard model for global temperature
+
+```{r holdout}
+h <- 10
+train_idx <- seq_len(ncol(Y) - h)
+test_years <- tail(years, h)
+
+ss_train <- fit_spec("Land estimated", "unconstrained", data = Y[, train_idx])
+ss_fc <- forecast(ss_train, h = h)$pred %>%
+  filter(t > length(train_idx)) %>%
+  transmute(series = .rownames, year = years[t], forecast = estimate)
+
+baseline_fc <- map_dfr(rownames(Y), function(s) {
+  y <- Y[s, train_idx]; n <- length(y)
+  rw <- tail(y, 1) + seq_len(h) * mean(diff(y))
+  ar <- arima(y, order = c(1, 1, 1), xreg = seq_len(n))
+  arima_pred <- predict(ar, n.ahead = h, newxreg = n + seq_len(h))$pred
+  tibble(series = s, year = test_years,
+         `Random walk + drift` = rw, `ARIMA(1,1,1) + drift` = as.numeric(arima_pred))
+})
+
+actual <- tibble(series = rep(rownames(Y), each = h), year = rep(test_years, 2),
+                 actual = c(Y["global", -train_idx], Y["land", -train_idx]))
+
+holdout <- ss_fc %>% rename(`State-space (this model)` = forecast) %>%
+  left_join(baseline_fc, by = c("series", "year")) %>%
+  left_join(actual, by = c("series", "year"))
+
+holdout %>%
+  pivot_longer(-c(series, year, actual), names_to = "model", values_to = "pred") %>%
+  group_by(model, series) %>%
+  summarise(RMSE = sqrt(mean((pred - actual)^2)), bias = mean(pred - actual), .groups = "drop") %>%
+  pivot_wider(names_from = series, values_from = c(RMSE, bias)) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 3))) %>%
+  arrange(RMSE_global) %>%
+  knitr::kable()
+```
+
+All three methods **under-predict** 2014–2023 (negative bias). The models assume the long-run
+1850–2013 warming rate continues, but warming has sped up in recent decades. The drift estimate
+from 1970 onwards shows this:
+
+```{r recent-drift}
+recent <- years >= 1970
+fit_recent <- fit_spec("Land estimated", "unconstrained", data = Y[, recent])
+tibble(period = c("1850–2023", "1970–2023"),
+       drift_per_decade = 10 * c(coef(best)$U[1], coef(fit_recent)$U[1])) %>%
+  mutate(drift_per_decade = round(drift_per_decade, 3)) %>%
+  knitr::kable(col.names = c("Period", "Warming rate (°C per decade)"))
+```
+
+## Forecast: 2024–2033
+
+Here is a 10-year forecast of the underlying trend. Because the long-run drift understates recent
+warming, the forecast uses the model fitted on **1970–2023**.
+
+Fitted on 1970–2023, the trend's random-walk variance `q` shrinks to essentially zero:
+
+```{r recent-params}
+broom::tidy(MARSSparamCIs(fit_recent)) %>%
+  select(term, estimate, std.error) %>%
+  mutate(across(where(is.numeric), ~ signif(.x, 3))) %>%
+  knitr::kable()
+```
+
+Since 1970 the underlying trend behaves like a **straight line** rising about 0.2 °C per decade.
+Almost all year-to-year variation is noise around that line. The useful forecast is therefore for the
+**annual global anomaly**, with intervals that include that yearly noise. (These intervals do not
+include uncertainty in the estimated drift. That adds only about ±0.03 °C after 10 years, which is
+small next to the ±0.3 °C yearly noise.)
+
+```{r forecast, fig.height=4.5}
+hist_part <- tsSmooth(fit_recent, type = "xtT") %>%
+  transmute(year = years[recent][t], estimate = .estimate)
+
+fut_part <- forecast(fit_recent, h = 10)$pred %>%
+  filter(.rownames == "global", t > sum(recent)) %>%
+  mutate(year = years[recent][1] - 1 + t)
+
+p_fc <- ggplot() +
+  geom_point(data = filter(temps, year >= 1970), aes(year, global_land_ocean),
+             colour = "#4C78A8", size = 1, alpha = 0.7) +
+  geom_line(data = hist_part, aes(year, estimate), linewidth = 0.9) +
+  geom_ribbon(data = fut_part, aes(year, ymin = `Lo 95`, ymax = `Hi 95`), fill = "#E45756", alpha = 0.2) +
+  geom_ribbon(data = fut_part, aes(year, ymin = `Lo 80`, ymax = `Hi 80`), fill = "#E45756", alpha = 0.3) +
+  geom_line(data = fut_part, aes(year, estimate), colour = "#E45756", linewidth = 1) +
+  labs(x = NULL, y = "Global temperature anomaly (°C)",
+       title = "Underlying trend since 1970 and forecast of annual global anomalies (80% / 95% intervals)") +
+  theme_minimal() + theme(plot.title = element_text(size = 11))
+p_fc
+save_fig(p_fc, "forecast.png")
+
+fut_part %>% filter(year %in% c(2024, 2028, 2033)) %>%
+  transmute(year, forecast = estimate, lower_95 = `Lo 95`, upper_95 = `Hi 95`) %>%
+  mutate(across(-year, ~ round(.x, 2))) %>% knitr::kable()
+```
+
+## Conclusions
+
+- **One shared trend explains both records well**, once the model allows land to respond more
+  strongly (loading ≈ 1.7) and lets the two records' measurement errors be correlated. This model
+  beats the equal-loading versions on AICc by a wide margin.
+- **The Kalman smoother gives a clean estimate of the trend with uncertainty bands**, separating
+  real temperature changes from measurement noise without differencing away the trend.
+- **The state-space model forecasts about as well as ARIMA** on 2014–2023. ARIMA is slightly more
+  accurate (global RMSE 0.395 vs 0.406 °C), but the state-space model is easier to interpret and models
+  both series together. All the models share the same weakness: a constant drift fitted over 160+ years
+  under-predicts recent warming by about 0.37 °C (global) on average.
+- **The model is adequate for the global series but not fully for land**: the land residuals are
+  still autocorrelated, so land has its own persistent swings that the shared trend misses.
+- **The warming rate since 1970 is much higher than the long-run average**, so forecasts should use
+  recent data or a model whose drift can change over time.
+
+**Possible extensions:** a time-varying drift (a local linear trend model), an AR(1) error or extra
+state for land, covariates such as CO₂ concentration or ENSO, and adding the ocean-only series as a
+third observation.
